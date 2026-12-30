@@ -1,0 +1,32 @@
+{
+  "id": "morz-cf-sync",
+  "name": "Morz Cloudflare Sync",
+  "nameI18n": {
+    "zh": "Morz 云同步"
+  },
+  "description": "Personal sync client for paired devices. Requires an invitation.",
+  "descriptionI18n": {
+    "zh": "在已配对的桌面和安卓设备间同步笔记与图片。连接私人服务，需配对码。"
+  },
+  "version": "0.5.2",
+  "author": "hildxd",
+  "beta": true,
+  "sdk": 1,
+  "platforms": [
+    "desktop",
+    "android"
+  ],
+  "main": "main.js",
+  "styles": false,
+  "permissions": [
+    "vault:read",
+    "vault:write",
+    "workspace",
+    "settings",
+    "http"
+  ],
+  "network": [
+    "https://sync.hildxd.com/morz/*",
+    "https://api.cloudflare.com/client/v4/graphql"
+  ]
+}
