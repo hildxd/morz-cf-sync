@@ -154,6 +154,7 @@ module.exports={
      disabledWhen:{key:w.mode,equals:true},help:t('match','关闭同步后可修改。两端使用同名库。@v1 对应旧版默认库。','Turn off to edit. Match names on both devices. @v1 selects the legacy library.')});
   }
   fields.push(
+   {key:'todayLog',type:'button',label:logTitle,value:t('logOpen','查看日志','View log'),help:t('logHelp','仅本机，按完成时间倒序，点选查看文件。','Local device only. Select a sync to see files.'),action:viewLog},
    {key:'runSync',type:'button',label:t('manualSync','同步已启用的工作区','Sync enabled workspaces'),value:t('now','立即同步','Sync now'),action:()=>action(()=>sync(true))},
    ...advanced,tokenField);
   ctx.settings.defineSchema(fields);rows=next;signature=sig;
@@ -183,22 +184,99 @@ module.exports={
   }
   return plan;
  }
+ // Device-local daily log. Never store raw exceptions or request objects.
+ const logTitle=t('todayLog','今日同步日志','Today’s sync log');
+ const logKey='dailySyncLog1';
+ const pad=x=>String(x).padStart(2,'0');
+ const day=d=>[d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join('-');
+ const cleanLabel=x=>String(x).replace(/[\x00-\x1f\x7f]/g,' ').replace(/[a-z0-9_-]{32,}/gi,'…').slice(0,150);
+ const names={
+  up:t('logUp','上传','Uploaded'),down:t('logDown','下载','Downloaded'),
+  local:t('logLocal','本机删除','Deleted locally'),cloud:t('logCloud','云端删除','Deleted in cloud'),
+  conflict:t('logConflict','冲突','Conflict'),skip:t('logSkip','跳过','Skipped')
+ };
+ function beginLog(manual,label){
+  return {manual,label:cleanLabel(label),start:Date.now(),counts:{},events:[]};
+ }
+ function record(log,kind,path,reason=''){
+  log.counts[kind]=(log.counts[kind]||0)+1;
+  if(log.events.length<40)log.events.push([kind,cleanLabel(path),reason]);
+ }
+ function safeError(e){
+  const m=String(e?.message||'');
+  if(/^HTTP [1-5]\d\d$/.test(m))return m;
+  if(/offline|fetch|network|timeout|timed out|网络/i.test(m))return t('logNetwork','网络连接失败或超时','Network failure or timeout');
+  if(/verification|unverified/i.test(m))return t('logCheck','文件校验失败','File verification failed');
+  if(/Remote changed|云端已更新/.test(m))return t('logStale','云端版本变化，请重试','Remote changed. Retry');
+  if(/工作区|workspace/i.test(m))return t('logSpace','请检查工作区及同步设置','Check workspace and sync settings');
+  if(/设备|device/i.test(m))return t('logPair','请检查设备配对','Check device pairing');
+  return t('logUnknown','同步异常，请手动重试','Sync failed. Retry manually');
+ }
+ async function readLog(){
+  const today=day(new Date(Date.now())),saved=await store.get(logKey);
+  if(saved?.day===today&&Array.isArray(saved.rows))return saved;
+  return {day:today,rows:[]};
+ }
+ async function finishLog(log,e){
+  try{
+   const data=await readLog(),now=new Date(Date.now());
+   if(data.day!==day(now)){data.day=day(now);data.rows=[]}
+   log.time=[now.getHours(),now.getMinutes(),now.getSeconds()].map(pad).join(':');
+   log.ms=Math.max(0,now.getTime()-log.start);
+   delete log.start;
+   if(e)log.error=safeError(e);
+   else delete log.path;
+   data.rows.unshift(log);
+   data.rows.length=Math.min(data.rows.length,200);
+   while(data.rows.length>1&&JSON.stringify(data.rows).length>150000)data.rows.pop();
+   await store.set(logKey,data);
+  }catch{notice(t('logSave','本机日志保存失败','Local log could not be saved'),'warning')}
+ }
+ async function viewLog(){
+  const data=await readLog();
+  if(!data.rows.length)return notice(t('logNone','今天还没有同步记录','No syncs today'));
+  const items=data.rows.map((r,index)=>{
+   const state=r.error?t('failed','失败','Failed'):r.counts.skip||r.counts.conflict?t('warn','注意','Warning'):t('ok','成功','OK');
+   const summary=Object.entries(r.counts).map(([k,n])=>names[k]+' '+n).join(' · ');
+   const label=r.time+'  '+(r.manual?t('logManual','手动','Manual'):t('logAuto','自动','Auto'))+' · '+r.label+' · '+state;
+   const detail=[r.error,summary||(!r.error?t('logSame','无变化','No changes'):''),r.ms+' ms'].filter(Boolean).join(' · ');
+   return {label,detail,index};
+  });
+  function list(query=''){
+   ctx.ui.quickPick({placeholder:logTitle+' · '+data.day,initialQuery:query,items,
+    onPick(item,q){
+     const i=items.findIndex(x=>x===item||x.index===item.index||(x.label===item.label&&x.detail===item.detail));
+     const r=data.rows[i];if(!r)return;
+     const lines=[{label:t('logBack','返回今日日志','Back to today'),detail:items[i].detail}];
+     if(r.error)lines.push({label:r.error,detail:r.path||r.label});
+     for(const [kind,path,reason] of r.events)lines.push({label:names[kind]+' · '+path,detail:reason||r.time});
+     if(Object.values(r.counts).reduce((a,b)=>a+b,0)>r.events.length)lines.push({label:t('logLimit','仅列出前 40 项','First 40 events shown')});
+     ctx.ui.quickPick({placeholder:item.label,items:lines,onPick:()=>list(q),onCancel:()=>list(q)});
+    }
+   });
+  }
+  list();
+ }
  async function sync(manual){
-  const selected=await apply();
+  let selected,prefs;
+  try{selected=await apply();prefs=await ctx.settings.get()}
+  catch(e){await finishLog(beginLog(manual,t('config','同步设置','Sync settings')),e);throw e}
   if(!selected)return;
   if(!selected.length){if(manual)notice(message);return}
   const results=[];
-  const prefs=await ctx.settings.get();
   for(const b of selected){
    guard();
+   const log=beginLog(manual,b.label);
    const w=rows.find(x=>x.id===b.id);
    if(!w||prefs[w.mode]!==true||String(prefs[w.cloud]??w.defaultCloud).trim().normalize('NFC')!==b.name){
+    record(log,'skip',b.label,t('changedSettings','设置已变更','Settings changed'));await finishLog(log);
     results.push(b.label+' · '+t('pending','设置已变更，本轮跳过','Settings changed, skipping'));continue
    }
    try{
     if(!spaces().some(w=>w.id===b.id))throw Error(t('gone','工作区不可用','Workspace unavailable'));
-    results.push(b.label+' '+await syncOne(manual,b));
-   }catch(e){results.push(b.label+' ⚠ '+String(e.message).slice(0,100))}
+    results.push(b.label+' '+await syncOne(manual,b,log));
+    await finishLog(log);
+   }catch(e){await finishLog(log,e);results.push(b.label+' ⚠ '+String(e.message).slice(0,100))}
   }
   await refreshStorage(false);
   show(results.join(' · ')+(capacity?' · '+capacity:''));
@@ -219,7 +297,7 @@ module.exports={
   try{await fn()}catch(e){if(!closed){show(t('err','同步异常','Sync error'));notice(String(e.message).slice(0,120),'error')}}
   finally{busy=false}
  }
- async function syncOne(manual,binding){
+ async function syncOne(manual,binding,log){
   const prefix=binding.prefix;
   const field=rows.find(w=>w.id===binding.id);
   const assertEnabled=async()=>{
@@ -266,11 +344,12 @@ module.exports={
   const all=new Set([...local,...remote.keys()]);
   for(const p of all){
    await ctx.timers.nextTick();await assertEnabled();
-   if(prefix.length+p.length>700){skipped++;continue}
+   log.path=cleanLabel(p);
+   if(prefix.length+p.length>700){skipped++;record(log,'skip',p);continue}
    const k=keyFor(p),state=await store.get(k),r=remote.get(p);
    const prev=typeof state==='string'?state:state?.digest;
    const a=local.has(p)?await read(p):null;
-   if(local.has(p)&&(!a||a.length>4194304)){skipped++;continue}
+   if(local.has(p)&&(!a||a.length>4194304)){skipped++;record(log,'skip',p);continue}
    const data=a?pack(a):null,h=a?await hash(data):null;
    if(r?.gone){
     if(!a){
@@ -284,7 +363,7 @@ module.exports={
       const backup=await request('archive',{path:p,rev:r.rev});
       if(await hash(backup.data)!==r.digest)throw Error('Archive verification failed');
      }else if(typeof v.trash!=='function'){
-      skipped++;continue;
+      skipped++;record(log,'skip',p);continue;
      }
      const active=spaces().find(w=>w.active===true||w.current===true);
      let safe=active?active.id===binding.id:true;
@@ -294,27 +373,27 @@ module.exports={
      if(!safe||!await v.exists(p)||!await v.exists(p,opts))throw Error(t('switch','请打开目标工作区后同步删除','Open the target workspace to apply deletion'));
      await assertEnabled();
      const latest=await read(p);
-     if(!latest||await hash(pack(latest))!==h){conflicts++;continue}
+     if(!latest||await hash(pack(latest))!==h){conflicts++;record(log,'conflict',p);continue}
      const current=md(p)?encode(await v.read(p)):new Uint8Array(await (await v.readBlob(p)).arrayBuffer());
-     if(await hash(pack(current))!==h){skipped++;continue}
+     if(await hash(pack(current))!==h){skipped++;record(log,'skip',p);continue}
      guard();
      if(typeof v.trash==='function')await v.trash(p);
      else if(!r.purged&&h===r.digest)await v.remove(p);
-     else {skipped++;continue}
-     if(await v.exists(p,opts)){skipped++;continue}
-     await markGone(k,r.rev);removed++;continue;
+     else {skipped++;record(log,'skip',p);continue}
+     if(await v.exists(p,opts)){skipped++;record(log,'skip',p);continue}
+     await markGone(k,r.rev);removed++;record(log,'local',p);continue;
     }
     // Never erase an unsynced local copy. A known edit or recreation wins.
     if(!prev&&!(state?.gone&&state.rev===r.rev)){
-     if(!manual||!await ctx.ui.confirm({title:t('recover','云端已删除，保留本机文件并重新上传？','Upload this local file again?'),message:p})){conflicts++;continue}
+     if(!manual||!await ctx.ui.confirm({title:t('recover','云端已删除，保留本机文件并重新上传？','Upload this local file again?'),message:p})){conflicts++;record(log,'conflict',p);continue}
     }
-    if(prev)conflicts++;
+    if(prev){conflicts++;record(log,'conflict',p);}
    }else{
     if(r&&h===r.digest){if(prev!==h||state?.rev!==r.rev)await remember(k,h,r.rev);continue}
-    if(prev&&!r){skipped++;continue}
+    if(prev&&!r){skipped++;record(log,'skip',p);continue}
     if(prev&&!a&&r.digest===prev&&(!state.rev||state.rev===r.rev)){
      if(!await v.exists(p,opts))pending.push({p,k,r,legacy:typeof state==='string'});
-     else skipped++;
+     else {skipped++;record(log,'skip',p);}
      continue;
     }
    }
@@ -325,7 +404,7 @@ module.exports={
      const saved=await request('get',{path:p,rev:result.rev});
      if(await hash(saved.data)!==h)throw Error('Readback verification failed');
     }
-    await remember(k,h,result.rev);up++;continue
+    await remember(k,h,result.rev);up++;record(log,'up',p);continue
    }
    const file=await request('get',{path:p,rev:r.rev});
    if(await hash(file.data)!==r.digest)throw Error('Download verification failed');
@@ -345,18 +424,18 @@ module.exports={
      const saved=await request('get',{path:p,rev:next.rev});
      if(await hash(saved.data)!==h)throw Error('Readback verification failed');
     }
-    await remember(k,h,next.rev);up++;continue
+    await remember(k,h,next.rev);up++;record(log,'up',p);continue
     }
     if(!await v.exists(copy,opts)){
      if(md(p))await v.create(copy,text,opts);
      else await v.writeBlob(copy,new Blob([incoming]),opts);
     }
-    conflicts++;continue
+    conflicts++;record(log,'conflict',p);continue
    }
    if(!a){
     const dirs=p.split('/');dirs.pop();let dir='';
     for(const name of dirs){dir=dir?dir+'/'+name:name;if(!await v.exists(dir,opts))await v.mkdir(dir,opts)}
-    if(await v.exists(p,opts)){skipped++;continue}
+    if(await v.exists(p,opts)){skipped++;record(log,'skip',p);continue}
     if(md(p))await v.create(p,text,opts);
     else await v.writeBlob(p,new Blob([incoming]),opts);
    }else{
@@ -364,8 +443,8 @@ module.exports={
     await v.process(p,current=>current===before?text:null,opts);
    }
    const check=await read(p);
-   if(!check||await hash(pack(check))!==r.digest){skipped++;continue}
-   await remember(k,r.digest,r.rev);down++;
+   if(!check||await hash(pack(check))!==r.digest){skipped++;record(log,'skip',p);continue}
+   await remember(k,r.digest,r.rev);down++;record(log,'down',p);
   }
   // Publish deletions last so renamed files are uploaded first.
   if(pending.length){
@@ -374,13 +453,13 @@ module.exports={
     title:t('batch','同步删除以下文件？','Sync these deletions?')+' ('+pending.length+')',
     message:binding.label+'\n'+pending.slice(0,10).map(x=>x.p).join('\n')+'\n'+t('recoverable','云端保留可恢复副本。取消则暂不删除。','Cloud copies remain recoverable. Cancel to defer.')
    }));
-   if(!approved){skipped+=pending.length}
+   if(!approved){skipped+=pending.length;for(const x of pending)record(log,'skip',x.p,t('waitDelete','删除未确认','Deletion not confirmed'))}
    else for(const {p,k,r} of pending){
-    await assertEnabled();
-    if(!spaces().some(w=>w.id===binding.id)||await v.exists(p,opts)!==false){skipped++;continue}
+    log.path=cleanLabel(p);await assertEnabled();
+    if(!spaces().some(w=>w.id===binding.id)||await v.exists(p,opts)!==false){skipped++;record(log,'skip',p);continue}
     const result=await request('delete',{path:p,rev:r.rev,digest:r.digest});
     if(!result.gone||result.rev!==r.rev+1)throw Error('Deletion not confirmed');
-    await markGone(k,result.rev);removed++;
+    await markGone(k,result.rev);removed++;record(log,'cloud',p);
    }
   }
   const result='↑'+up+' ↓'+down+' · '+t('deleted','删除','Deleted')+' '+removed+' · '+t('conflicts','冲突','Conflicts')+' '+conflicts+' · '+t('skip','跳过','Skipped')+' '+skipped;
@@ -395,13 +474,14 @@ module.exports={
   if(!name)return;
   const {token}=await api('join',code,{name});
   if(!/^[a-f0-9]{64}$/.test(token))throw Error('Invalid device response');
-  await store.set('plan',[]);await store.set('binding',null);auto=false;await store.set('auto',false);
+  await store.set(logKey,null);await store.set('plan',[]);await store.set('binding',null);auto=false;await store.set('auto',false);
   await ctx.settings.set({token,...Object.fromEntries(rows.map(w=>[w.mode,false]))});
   show(t('ready','已连接，待绑定','Connected, bind workspace'));
   notice(message);
  });
  command('storage',t('usage','查看云端剩余空间','Check cloud storage'),()=>refreshStorage(true));
 
+ ctx.ui.command({id:'today-log',name:logTitle,run:viewLog});
  command('sync',t('now','立即同步','Sync now'),()=>sync(true));
  async function trashItems(plan,token){
   const items=[];
@@ -453,7 +533,7 @@ module.exports={
   const {token}=await ctx.settings.get();
   if(!await ctx.ui.confirm({title:t('revoke','撤销本机连接？','Revoke this device?'),message:endpoint}))return;
   await api('revoke',token,{id:await hash(token)});
-  auto=false;await store.set('auto',false);await store.set('plan',[]);await store.set('binding',null);await ctx.settings.set({token:'',...Object.fromEntries(rows.map(w=>[w.mode,false]))});await store.set('meter3',null);capacity='';signature='';await schema();show('');
+  auto=false;await store.set('auto',false);await store.set('plan',[]);await store.set('binding',null);await ctx.settings.set({token:'',...Object.fromEntries(rows.map(w=>[w.mode,false]))});await store.set('meter3',null);await store.set(logKey,null);capacity='';signature='';await schema();show('');
  });
  const last=await store.get('meter3');
  if(last)summary=last.summary||'';

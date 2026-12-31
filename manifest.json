@@ -8,7 +8,7 @@
   "descriptionI18n": {
     "zh": "在已配对的桌面和安卓设备间同步笔记与图片。连接私人服务，需配对码。"
   },
-  "version": "0.5.2",
+  "version": "0.5.3",
   "author": "hildxd",
   "beta": true,
   "sdk": 1,
